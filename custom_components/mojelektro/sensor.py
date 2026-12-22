@@ -1002,6 +1002,7 @@ def _register_yearly_listeners(
     entry: ConfigEntry,
     yearly: YearlyCoordinator,
 ) -> None:
+    @callback
     def _run_slot(_now: datetime) -> None:
         entry.async_create_background_task(
             hass,
@@ -1026,6 +1027,8 @@ def _register_yearly_listeners(
     yearly._slot_unsubs = [slot_unsub]
     entry.async_on_unload(slot_unsub)
     entry.async_on_unload(midnight_unsub)
+
+    @callback
     def _start_fetch() -> None:
         entry.async_create_background_task(
             hass,
@@ -1037,6 +1040,7 @@ def _register_yearly_listeners(
         _start_fetch()
     else:
 
+        @callback
         def _fetch_when_started(_event: Event) -> None:
             _start_fetch()
 

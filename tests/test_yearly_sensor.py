@@ -16,6 +16,7 @@ from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorStateClass,
 )
+from homeassistant.core import HassJob, HassJobType
 from homeassistant.const import UnitOfEnergy
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -1495,9 +1496,11 @@ def test_startup_fetch_uses_a_background_task() -> None:
     ):
         _register_yearly_listeners(hass, entry, yearly)
     entry.async_create_background_task.assert_not_called()
+    assert HassJob(tracked[0]).job_type is HassJobType.Callback
     tracked[0](datetime(2026, 6, 15, 7, tzinfo=UTC))
     entry.async_create_background_task.assert_called_once()
     callback = hass.bus.async_listen_once.call_args[0][1]
+    assert HassJob(callback).job_type is HassJobType.Callback
     callback(None)
     assert entry.async_create_background_task.call_count == 2
     assert entry.async_create_background_task.call_args.args[0] is hass
