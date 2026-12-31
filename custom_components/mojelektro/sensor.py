@@ -26,6 +26,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.entity import generate_entity_id
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import (
@@ -71,6 +72,10 @@ from .yearly import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Contracted powers are not in every payload. The entities still have to exist
+# so a restart can restore the last value instead of leaving them unavailable.
+_CASOVNI_BLOCK_SENSORS = tuple(f"casovni_blok_{index}" for index in range(1, 6))
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
@@ -146,9 +151,13 @@ def _legacy_sensors(
     data = coordinator.data
     if not isinstance(data, dict) or not data:
         return []
+    measurements = list(data)
+    for name in _CASOVNI_BLOCK_SENSORS:
+        if name not in data:
+            measurements.append(name)
     return [
         MojElektroSensor(coordinator, entry_id, measurement, meter_id, hass)
-        for measurement in data
+        for measurement in measurements
     ]
 
 
@@ -194,7 +203,7 @@ def _listen_for_legacy_sensors(
     entry.async_on_unload(_stop_listening)
 
 
-class MojElektroSensor(CoordinatorEntity, SensorEntity):
+class MojElektroSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
     """Representation of a Sensor from MojElektro."""
 
     def __init__(self, coordinator, entry_id, measurement_name, meter_id, hass):
@@ -247,13 +256,14 @@ class MojElektroSensor(CoordinatorEntity, SensorEntity):
         SensorEntity.state is final. This override keeps the last
         casovni_blok value when a later reading is missing.
         """
-        data = self.coordinator.data.get(self.measurement_name)
+        payload = self.coordinator.data
+        data = payload.get(self.measurement_name) if isinstance(payload, dict) else None
         if data is not None:
             try:
                 # Store the current data as the last known good state
                 self._last_known_state = float(data)
                 return self._last_known_state
-            except ValueError:
+            except (TypeError, ValueError):
                 pass
         
         # If data is None or invalid, return the last known good state for casovni_blok sensors
@@ -261,6 +271,31 @@ class MojElektroSensor(CoordinatorEntity, SensorEntity):
             return self._last_known_state
             
         return None
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last contracted power when this fetch omitted it."""
+
+        await super().async_added_to_hass()
+        if not self.measurement_name.startswith("casovni_blok"):
+            return
+        if self._last_known_state is not None:
+            return
+        payload = self.coordinator.data
+        if isinstance(payload, dict) and payload.get(self.measurement_name) is not None:
+            return
+        last_state = await self.async_get_last_state()
+        if last_state is None or last_state.state in (
+            "unknown",
+            "unavailable",
+            "none",
+            "",
+        ):
+            return
+        try:
+            self._last_known_state = float(last_state.state)
+        except (TypeError, ValueError):
+            return
+        self.async_write_ha_state()
 
     # Get the version from the manifest.json
     def get_version(self):

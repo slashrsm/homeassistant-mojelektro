@@ -11,6 +11,90 @@ from .yearly import RegisterFetch, build_meter_readings_url, reading_error_code
 
 _LOGGER = logging.getLogger(__name__)
 
+# Distributor placeholders for a year the customer has not filled in are 0 kW.
+_DISTRIBUTOR_AGREEMENT = "DISTRIBUTER"
+
+
+def _stamp_date(value: object) -> date | None:
+    """Calendar date of a portal timestamp. Midnight UTC is that civil day."""
+
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.date()
+
+
+def _positive_block_powers(moca: dict[str, Any]) -> dict[str, Any] | None:
+    """Block powers when at least one block is above 0 kW."""
+
+    powers: dict[str, Any] = {}
+    positive = False
+    for index in range(1, 6):
+        raw = moca.get(f"casovniBlok{index}")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            return None
+        powers[f"casovni_blok_{index}"] = raw
+        if number > 0:
+            positive = True
+    if not positive:
+        return None
+    return powers
+
+
+def _is_distributor_agreement(moca: dict[str, Any]) -> bool:
+    """True for a distributor placeholder, not a customer agreement."""
+
+    method = moca.get("nacinDolocitve")
+    return isinstance(method, str) and method.strip() == _DISTRIBUTOR_AGREEMENT
+
+
+def select_casovni_bloki(dogovorjene_moci: object, today: date) -> dict[str, Any]:
+    """Contracted block powers that apply on ``today``.
+
+    ``datumOd`` and ``datumDo`` are inclusive calendar dates. The portal
+    stores the last day as midnight UTC, so comparing that stamp with
+    ``datetime.now()`` drops the whole day.
+
+    A customer agreement wins over a distributor one. All-zero agreements
+    are ignored. After a customer agreement ends, its powers stay in use
+    until the next positive agreement starts.
+    """
+
+    if not isinstance(dogovorjene_moci, list):
+        return {}
+    user_covering: list[tuple[date, dict[str, Any]]] = []
+    other_covering: list[tuple[date, dict[str, Any]]] = []
+    user_started: list[tuple[date, dict[str, Any]]] = []
+    for moca in dogovorjene_moci:
+        if not isinstance(moca, dict) or not moca.get("veljavnost"):
+            continue
+        powers = _positive_block_powers(moca)
+        start = _stamp_date(moca.get("datumOd"))
+        end = _stamp_date(moca.get("datumDo"))
+        if powers is None or start is None or end is None or start > today:
+            continue
+        entry = (start, powers)
+        if _is_distributor_agreement(moca):
+            if today <= end:
+                other_covering.append(entry)
+            continue
+        user_started.append(entry)
+        if today <= end:
+            user_covering.append(entry)
+    chosen = user_covering or other_covering or user_started
+    if not chosen:
+        return {}
+    chosen.sort(key=lambda item: item[0])
+    return chosen[-1][1]
+
+
 class MojElektroApi:
     """Class to interact with the MojElektro API."""
 
@@ -355,18 +439,7 @@ class MojElektroApi:
 
     def _extract_casovni_bloki(self, dogovorjene_moci):
         """Extract 'casovni bloki' from 'dogovorjene moci'."""
-        current_date = datetime.now()
-        
-        for moca in dogovorjene_moci:
-            # Parse and convert the datetimes to naive datetimes
-            datum_od = datetime.strptime(moca.get('datumOd'), "%Y-%m-%dT%H:%M:%S%z").replace(tzinfo=None)
-            datum_do = datetime.strptime(moca.get('datumDo'), "%Y-%m-%dT%H:%M:%S%z").replace(tzinfo=None)
-            
-            # Check if the current date is within the validity period and veljavnost is true
-            if moca.get('veljavnost') and datum_od <= current_date <= datum_do:
-                return {f'casovni_blok_{i}': moca.get(f'casovniBlok{i}', 'N/A') for i in range(1, 6)}
-
-        return {}
+        return select_casovni_bloki(dogovorjene_moci, datetime.now().date())
         
         
     # Calculate consumption by block
